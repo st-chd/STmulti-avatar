@@ -28,10 +28,12 @@ const avatarFile = key => isPersona(key) ? key.slice(PERSONA_PREFIX.length) : ke
 const personaKey = file => `${PERSONA_PREFIX}${file}`;
 // 다른 확장이 다시 그릴 수 있게 설정이 바뀐 키를 알린다.
 const CHANGED_EVENT = 'multi_avatar_changed';
-const notifyChanged = key => {
-    Promise.resolve(SillyTavern.getContext().eventSource.emit(CHANGED_EVENT, { key }))
+const notifyChanged = (key, extra) => {
+    Promise.resolve(SillyTavern.getContext().eventSource.emit(CHANGED_EVENT, { key, ...extra }))
         .catch(error => console.error('[Multi Avatar] 변경 알림 실패', error));
 };
+// 서버는 기존 카드에 덮어 합치므로 빠진 키가 남는다. random은 끌 때 false로 보낸다.
+const cardPayload = data => ({ ...data, random: data.random === true });
 
 // getContext()는 호출마다 큰 객체를 새로 만들어, 동기 스캔 동안에는 한 번 받은 값을 재사용한다.
 let scanCtx = null;
@@ -222,8 +224,7 @@ async function writeCard(key, data) {
         return;
     }
     if (charIndex(key) < 0) throw new Error('캐릭터가 삭제되었거나 변경되었습니다.');
-    // 서버는 기존 카드에 덮어 합치므로 빠진 키가 남는다. random은 끌 때 false로 보낸다.
-    const payload = data === undefined ? ctx().constants.unset : { ...data, random: data.random === true };
+    const payload = data === undefined ? ctx().constants.unset : cardPayload(data);
     const result = await ctx().writeExtensionFieldBulk([key], KEY, payload);
     if (!result || result.failed?.length || !(data === undefined
         ? [...(result.updated ?? []), ...(result.skipped ?? [])] : result.updated ?? []).includes(key)) {
@@ -316,13 +317,17 @@ function installImportGuard() {
             if (!active) return response;
             try {
                 const c = ctx();
-                const result = await c.writeExtensionFieldBulk([avatar], KEY, replacing && previous ? previous : c.constants.unset);
+                // 새 PNG에 남은 값(random, 폴더)이 섞이지 않게 지금 설정을 빠짐없이 보낸다.
+                const kept = replacing && previous
+                    ? cardPayload({ ...previous, ...(previous.files.length ? { dir: imageDir(avatar, previous) } : {}) }) : null;
+                const result = await c.writeExtensionFieldBulk([avatar], KEY, kept ?? c.constants.unset);
                 if (!result || result.failed?.length
                     || ![...(result.updated ?? []), ...(result.skipped ?? [])].includes(avatar)) {
                     throw new Error('불러온 캐릭터의 추가 이미지 설정을 분리하지 못했습니다.');
                 }
                 libraries.delete(avatar);
                 if (c.extensionSettings[KEY]?.index) delete c.extensionSettings[KEY].index[avatar];
+                if (kept) notifyChanged(avatar);
                 return response;
             } catch (error) {
                 separationError = error;
@@ -438,6 +443,9 @@ async function setChatOverride(key, value) {
         for (const previousKey of chatKeys(key)) delete map[previousKey];
         if (value === undefined) delete map[key];
         else map[key] = value;
+        // 같은 값이면 저장·알림을 하지 않는다. 이전 이름 키가 새 이름으로 옮겨지는 경우는 달라진 것으로 본다.
+        const keys = Object.keys(map);
+        if (keys.length === Object.keys(previous).length && keys.every(k => Object.hasOwn(previous, k) && previous[k] === map[k])) return;
         replaceChatMap(map);
         try { await saveCurrentMetadata(target); } catch (error) {
             if (!target || sameChat(target, currentChatTarget())) replaceChatMap(previous);
@@ -1315,8 +1323,10 @@ async function purgeAll(log, scope = 'all') {
             ]);
 
             const plans = new Map();
+            const changed = new Set();
             const plan = (key, data) => {
                 if (!data?.files.length) return;
+                changed.add(key);
                 adoptLegacyImages(key, data);
                 const dir = safeDecode(imageDir(key, data));
                 plans.set(dir, new Set([...(plans.get(dir) ?? []), ...data.files]));
@@ -1379,11 +1389,14 @@ async function purgeAll(log, scope = 'all') {
             }
 
             const current = { chat_metadata: { [KEY]: { ...(ctx().chatMetadata?.[KEY] ?? {}) } } };
+            const chatKeysBefore = Object.keys(current.chat_metadata[KEY]);
             if (stripMeta([current], scope)) {
+                for (const key of chatKeysBefore) if (!Object.hasOwn(current.chat_metadata[KEY] ?? {}, key)) changed.add(key);
                 replaceChatMap(current.chat_metadata[KEY] ?? {});
                 await saveCurrentMetadata(currentChatTarget());
             }
             closePicker();
+            changed.forEach(key => notifyChanged(key));
 
             const completed = scope === 'all' ? '모든 데이터 정리가 완료되었습니다.'
                 : `${scope === 'persona' ? '페르소나' : '캐릭터'} 추가 이미지와 관련 설정 정리가 완료되었습니다.`;
@@ -1590,7 +1603,7 @@ function exposeApi() {
         },
         async deleteImage(key, file, options) {
             assertKey(key);
-            return deleteImage(key, file, options);
+            return deleteImage(key, file, options ?? {});
         },
         async setListImage(key, file) {
             assertKey(key);
@@ -1599,6 +1612,8 @@ function exposeApi() {
         async setChatImage(key, file) {
             const d = await apiImages(key);
             if (!currentChatTarget()) throw new Error('열린 채팅이 없습니다.');
+            // 페르소나는 한 채팅에서 여러 개를 쓸 수 있어 멤버 확인은 캐릭터만 한다.
+            if (!isPersona(key) && !currentChatKeys().includes(key)) throw new Error('현재 채팅에 없는 캐릭터입니다.');
             if (file && !d?.files.includes(file)) throw new Error('없는 이미지입니다.');
             return setChatOverride(key, file ?? undefined);
         },
@@ -1717,7 +1732,7 @@ jQuery(async () => {
             const d = await loadLibrary(oldAvatar);
             if (d?.files?.length) {
                 adoptLegacyImages(oldAvatar, d);
-                const data = { ...d, dir: imageDir(oldAvatar, d) };
+                const data = cardPayload({ ...d, dir: imageDir(oldAvatar, d) });
                 const result = await ctx().writeExtensionFieldBulk([newAvatar], KEY, data);
                 if (!result?.updated?.includes(newAvatar)) throw new Error('이름 변경 후 이미지 설정을 저장하지 못했습니다.');
                 cacheLibrary(newAvatar, data);
@@ -1731,6 +1746,7 @@ jQuery(async () => {
             delete renamed[newAvatar];
             renamed[oldAvatar] = newAvatar;
             await saveLocalSettings();
+            notifyChanged(newAvatar, { previousKey: oldAvatar });
         }));
     });
 
