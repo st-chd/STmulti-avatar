@@ -222,7 +222,9 @@ async function writeCard(key, data) {
         return;
     }
     if (charIndex(key) < 0) throw new Error('캐릭터가 삭제되었거나 변경되었습니다.');
-    const result = await ctx().writeExtensionFieldBulk([key], KEY, data === undefined ? ctx().constants.unset : data);
+    // 서버는 기존 카드에 덮어 합치므로 빠진 키가 남는다. random은 끌 때 false로 보낸다.
+    const payload = data === undefined ? ctx().constants.unset : { ...data, random: data.random === true };
+    const result = await ctx().writeExtensionFieldBulk([key], KEY, payload);
     if (!result || result.failed?.length || !(data === undefined
         ? [...(result.updated ?? []), ...(result.skipped ?? [])] : result.updated ?? []).includes(key)) {
         throw new Error('캐릭터 이미지 설정을 저장하지 못했습니다. 이미지 파일은 보존했습니다.');
