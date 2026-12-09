@@ -26,6 +26,14 @@ const PERSONA_PREFIX = 'persona:';
 const isPersona = key => key.startsWith(PERSONA_PREFIX);
 const avatarFile = key => isPersona(key) ? key.slice(PERSONA_PREFIX.length) : key;
 const personaKey = file => `${PERSONA_PREFIX}${file}`;
+// 다른 확장이 다시 그릴 수 있게 설정이 바뀐 키를 알린다.
+const CHANGED_EVENT = 'multi_avatar_changed';
+const notifyChanged = (key, extra) => {
+    Promise.resolve(SillyTavern.getContext().eventSource.emit(CHANGED_EVENT, { key, ...extra }))
+        .catch(error => console.error('[Multi Avatar] 변경 알림 실패', error));
+};
+// 서버는 기존 카드에 덮어 합치므로 빠진 키가 남는다. random은 끌 때 false로 보낸다.
+const cardPayload = data => ({ ...data, random: data.random === true });
 
 // getContext()는 호출마다 큰 객체를 새로 만들어, 동기 스캔 동안에는 한 번 받은 값을 재사용한다.
 let scanCtx = null;
@@ -212,15 +220,18 @@ async function writeCard(key, data) {
             else c.extensionSettings[KEY] = previous;
             throw error;
         }
+        notifyChanged(key);
         return;
     }
     if (charIndex(key) < 0) throw new Error('캐릭터가 삭제되었거나 변경되었습니다.');
-    const result = await ctx().writeExtensionFieldBulk([key], KEY, data === undefined ? ctx().constants.unset : data);
+    const payload = data === undefined ? ctx().constants.unset : cardPayload(data);
+    const result = await ctx().writeExtensionFieldBulk([key], KEY, payload);
     if (!result || result.failed?.length || !(data === undefined
         ? [...(result.updated ?? []), ...(result.skipped ?? [])] : result.updated ?? []).includes(key)) {
         throw new Error('캐릭터 이미지 설정을 저장하지 못했습니다. 이미지 파일은 보존했습니다.');
     }
     cacheLibrary(key, data);
+    notifyChanged(key);
 }
 
 let importGuardCleanup = null;
@@ -306,13 +317,17 @@ function installImportGuard() {
             if (!active) return response;
             try {
                 const c = ctx();
-                const result = await c.writeExtensionFieldBulk([avatar], KEY, replacing && previous ? previous : c.constants.unset);
+                // 새 PNG에 남은 값(random, 폴더)이 섞이지 않게 지금 설정을 빠짐없이 보낸다.
+                const kept = replacing && previous
+                    ? cardPayload({ ...previous, ...(previous.files.length ? { dir: imageDir(avatar, previous) } : {}) }) : null;
+                const result = await c.writeExtensionFieldBulk([avatar], KEY, kept ?? c.constants.unset);
                 if (!result || result.failed?.length
                     || ![...(result.updated ?? []), ...(result.skipped ?? [])].includes(avatar)) {
                     throw new Error('불러온 캐릭터의 추가 이미지 설정을 분리하지 못했습니다.');
                 }
                 libraries.delete(avatar);
                 if (c.extensionSettings[KEY]?.index) delete c.extensionSettings[KEY].index[avatar];
+                if (kept) notifyChanged(avatar);
                 return response;
             } catch (error) {
                 separationError = error;
@@ -428,12 +443,16 @@ async function setChatOverride(key, value) {
         for (const previousKey of chatKeys(key)) delete map[previousKey];
         if (value === undefined) delete map[key];
         else map[key] = value;
+        // 같은 값이면 저장·알림을 하지 않는다. 이전 이름 키가 새 이름으로 옮겨지는 경우는 달라진 것으로 본다.
+        const keys = Object.keys(map);
+        if (keys.length === Object.keys(previous).length && keys.every(k => Object.hasOwn(previous, k) && previous[k] === map[k])) return;
         replaceChatMap(map);
         try { await saveCurrentMetadata(target); } catch (error) {
             if (!target || sameChat(target, currentChatTarget())) replaceChatMap(previous);
             throw error;
         }
         refresh();
+        notifyChanged(key);
     });
 }
 
@@ -899,7 +918,7 @@ async function rollNewChat() {
         if (!sameChat(target, currentChatTarget())) return;
         const previous = { ...(ctx().chatMetadata?.[KEY] ?? {}) };
         const map = { ...previous };
-        let changed = false;
+        const rolled = [];
         for (const key of keys) {
             if (chatKeys(key).some(candidate => Object.hasOwn(map, candidate))) continue;
             await loadLibrary(key).catch(() => {});
@@ -908,10 +927,10 @@ async function rollNewChat() {
             // 첫 렌더에서 이미 보여준 이미지가 있으면 그대로 저장해 바뀌지 않게 한다.
             const shown = firstRenderPicks?.chatId === target.id ? firstRenderPicks.files.get(key) : undefined;
             map[key] = shown === '' || d.files.includes(shown) ? shown : pickRandom(d.files);
-            changed = true;
+            rolled.push(key);
         }
         if (firstRenderPicks?.chatId === target.id) firstRenderPicks = null;
-        if (!changed || !sameChat(target, currentChatTarget())) return;
+        if (!rolled.length || !sameChat(target, currentChatTarget())) return;
         replaceChatMap(map);
         // 첫 메시지가 기본 이미지로 보이는 시간을 줄이려고 저장 왕복보다 먼저 표시한다.
         refresh();
@@ -919,6 +938,7 @@ async function rollNewChat() {
             if (sameChat(target, currentChatTarget())) { replaceChatMap(previous); refresh(); }
             throw error;
         }
+        rolled.forEach(notifyChanged);
     });
 }
 
@@ -1043,25 +1063,37 @@ async function prepareImage(file) {
 
 let uploading = false;
 
-async function addImage(key) {
-    if (uploading) return;
+/** 파일 선택창을 연다. 이미 열린 선택창이 남아 있으면 null. */
+function pickImageFile() {
     if (picking) {
         // 취소 이벤트를 보내지 않는 브라우저는 선택창이 닫혀도 대기가 남으므로, 포커스가 돌아온 뒤 다시 누르면 새로 연다.
-        if (!picking.focused) return;
+        if (!picking.focused) return Promise.resolve(null);
         picking.cancel();
     }
+    // 파일 선택은 클릭 처리 안에서 바로 열어야 브라우저가 막지 않는다.
+    return pickFile();
+}
+
+/** 크롭 후 저장한다. 저장한 파일명, 크롭을 취소하면 null을 돌려주고 실패하면 throw. */
+async function uploadImage(key, file) {
+    if (uploading) throw new Error('다른 이미지를 올리는 중입니다.');
+    uploading = true;
     try {
-        // 파일 선택은 클릭 처리 안에서 바로 열어야 브라우저가 막지 않는다.
-        const file = await pickFile();
-        if (!file) return;
-        uploading = true;
         const image = await prepareImage(file);
-        if (image) await mutate(() => saveImage(key, image));
+        return image ? await mutate(() => saveImage(key, image)) : null;
+    } finally {
+        uploading = false;
+    }
+}
+
+async function addImage(key) {
+    if (uploading) return;
+    try {
+        const file = await pickImageFile();
+        if (file) await uploadImage(key, file);
     } catch (error) {
         console.error('[Multi Avatar] 업로드 실패', error);
         toastr.error(error.message || '이미지 업로드에 실패했습니다.');
-    } finally {
-        uploading = false;
     }
 }
 
@@ -1100,15 +1132,17 @@ async function saveImage(key, image) {
     await writeCard(key, { ...latest, dir: path[2], files: [...latest.files, saved] });
     renderStrip();
     refresh();
+    return saved;
 }
 
-async function deleteImage(key, file) {
-    if (!await ctx().Popup.show.confirm('이미지 삭제', `${escapeHtml(file)} 을(를) 삭제할까요?`)) return;
+/** 삭제했으면 true, 취소했거나 없는 파일이면 false. */
+async function deleteImage(key, file, { confirm = true } = {}) {
+    if (confirm && !await ctx().Popup.show.confirm('이미지 삭제', `${escapeHtml(file)} 을(를) 삭제할까요?`)) return false;
 
     return mutate(async () => {
         await loadLibrary(key);
         const d = cardData(key);
-        if (!d?.files.includes(file)) return;
+        if (!d?.files.includes(file)) return false;
         const dir = imageDir(key, d);
         adoptLegacyImages(key, d);
 
@@ -1131,6 +1165,7 @@ async function deleteImage(key, file) {
 
         renderStrip();
         refresh();
+        return true;
     });
 }
 
@@ -1288,8 +1323,10 @@ async function purgeAll(log, scope = 'all') {
             ]);
 
             const plans = new Map();
+            const changed = new Set();
             const plan = (key, data) => {
                 if (!data?.files.length) return;
+                changed.add(key);
                 adoptLegacyImages(key, data);
                 const dir = safeDecode(imageDir(key, data));
                 plans.set(dir, new Set([...(plans.get(dir) ?? []), ...data.files]));
@@ -1352,11 +1389,14 @@ async function purgeAll(log, scope = 'all') {
             }
 
             const current = { chat_metadata: { [KEY]: { ...(ctx().chatMetadata?.[KEY] ?? {}) } } };
+            const chatKeysBefore = Object.keys(current.chat_metadata[KEY]);
             if (stripMeta([current], scope)) {
+                for (const key of chatKeysBefore) if (!Object.hasOwn(current.chat_metadata[KEY] ?? {}, key)) changed.add(key);
                 replaceChatMap(current.chat_metadata[KEY] ?? {});
                 await saveCurrentMetadata(currentChatTarget());
             }
             closePicker();
+            changed.forEach(key => notifyChanged(key));
 
             const completed = scope === 'all' ? '모든 데이터 정리가 완료되었습니다.'
                 : `${scope === 'persona' ? '페르소나' : '캐릭터'} 추가 이미지와 관련 설정 정리가 완료되었습니다.`;
@@ -1513,6 +1553,77 @@ function addImageDrawer(anchor, prefix) {
         </div>`);
 }
 
+/*
+ * 다른 확장용 공개 함수. key는 캐릭터 아바타 파일명, 페르소나는 personaKey(파일명).
+ * 저장은 UI와 같은 함수를 거치므로 화면 갱신·정리 기록·저장 순서가 그대로 지켜진다.
+ */
+function assertKey(key) {
+    if (typeof key !== 'string' || !key) throw new Error('key가 올바르지 않습니다.');
+    if (isPersona(key)) {
+        if (!Object.hasOwn(ctx().powerUserSettings.personas ?? {}, avatarFile(key))) throw new Error('없는 페르소나입니다.');
+    } else if (charIndex(key) < 0) throw new Error('없는 캐릭터입니다.');
+}
+
+async function apiImages(key) {
+    assertKey(key);
+    await loadLibrary(key);
+    return cardData(key);
+}
+
+function exposeApi() {
+    globalThis.MultiAvatar = Object.freeze({
+        version: 1,
+        events: Object.freeze({ CHANGED: CHANGED_EVENT }),
+        personaKey,
+        async getImages(key) {
+            const d = await apiImages(key);
+            return {
+                original: originalUrl(key),
+                list: d?.list ?? null,
+                random: !!d?.random,
+                files: (d?.files ?? []).map(file => ({ file, url: imgUrl(key, file) })),
+            };
+        },
+        async getCurrentImage(key, mode = 'chat') {
+            if (mode !== 'chat' && mode !== 'list') throw new Error("mode는 'chat' 또는 'list'입니다.");
+            await apiImages(key);
+            const file = resolve(key, mode);
+            return file ? imgUrl(key, file) : originalUrl(key);
+        },
+        async pickAndAdd(key) {
+            assertKey(key);
+            if (uploading) throw new Error('다른 이미지를 올리는 중입니다.');
+            const file = await pickImageFile();
+            return file ? uploadImage(key, file) : null;
+        },
+        async addImage(key, file) {
+            assertKey(key);
+            if (!(file instanceof Blob)) throw new Error('File 또는 Blob을 넘겨 주세요.');
+            return uploadImage(key, file);
+        },
+        async deleteImage(key, file, options) {
+            assertKey(key);
+            return deleteImage(key, file, options ?? {});
+        },
+        async setListImage(key, file) {
+            assertKey(key);
+            return setListImage(key, file || null);
+        },
+        async setChatImage(key, file) {
+            const d = await apiImages(key);
+            if (!currentChatTarget()) throw new Error('열린 채팅이 없습니다.');
+            // 페르소나는 한 채팅에서 여러 개를 쓸 수 있어 멤버 확인은 캐릭터만 한다.
+            if (!isPersona(key) && !currentChatKeys().includes(key)) throw new Error('현재 채팅에 없는 캐릭터입니다.');
+            if (file && !d?.files.includes(file)) throw new Error('없는 이미지입니다.');
+            return setChatOverride(key, file ?? undefined);
+        },
+        async setRandom(key, on) {
+            assertKey(key);
+            return setRandom(key, !!on);
+        },
+    });
+}
+
 jQuery(async () => {
     const { eventSource, event_types } = ctx();
 
@@ -1621,7 +1732,7 @@ jQuery(async () => {
             const d = await loadLibrary(oldAvatar);
             if (d?.files?.length) {
                 adoptLegacyImages(oldAvatar, d);
-                const data = { ...d, dir: imageDir(oldAvatar, d) };
+                const data = cardPayload({ ...d, dir: imageDir(oldAvatar, d) });
                 const result = await ctx().writeExtensionFieldBulk([newAvatar], KEY, data);
                 if (!result?.updated?.includes(newAvatar)) throw new Error('이름 변경 후 이미지 설정을 저장하지 못했습니다.');
                 cacheLibrary(newAvatar, data);
@@ -1635,6 +1746,7 @@ jQuery(async () => {
             delete renamed[newAvatar];
             renamed[oldAvatar] = newAvatar;
             await saveLocalSettings();
+            notifyChanged(newAvatar, { previousKey: oldAvatar });
         }));
     });
 
@@ -1705,6 +1817,7 @@ jQuery(async () => {
         }
     });
 
+    exposeApi();
     refresh();
     renderStrip();
 });
